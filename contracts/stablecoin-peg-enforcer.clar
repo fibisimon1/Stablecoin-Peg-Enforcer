@@ -5,6 +5,10 @@
 (define-constant ERR_LIQUIDATION_REQUIRED (err u104))
 (define-constant ERR_INSUFFICIENT_BALANCE (err u105))
 (define-constant ERR_ORACLE_STALE (err u106))
+(define-constant ERR_PROPOSAL_NOT_FOUND (err u107))
+(define-constant ERR_VOTING_PERIOD_ENDED (err u108))
+(define-constant ERR_ALREADY_VOTED (err u109))
+(define-constant ERR_PROPOSAL_NOT_EXECUTABLE (err u110))
 
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant PEG_PRICE u1000000)
@@ -12,6 +16,8 @@
 (define-constant LIQUIDATION_THRESHOLD u120)
 (define-constant STABILITY_FEE u5)
 (define-constant MAX_ORACLE_AGE u100)
+(define-constant VOTING_PERIOD u1008)
+(define-constant MIN_PROPOSAL_THRESHOLD u1000000000)
 
 (define-fungible-token stable-token)
 
@@ -21,6 +27,10 @@
 (define-data-var total-debt uint u0)
 (define-data-var emergency-pause bool false)
 (define-data-var stability-pool uint u0)
+(define-data-var proposal-nonce uint u0)
+(define-data-var governance-min-collateral-ratio uint MIN_COLLATERAL_RATIO)
+(define-data-var governance-liquidation-threshold uint LIQUIDATION_THRESHOLD)
+(define-data-var governance-stability-fee uint STABILITY_FEE)
 
 (define-map user-positions 
   principal 
@@ -32,6 +42,24 @@
 )
 
 (define-map authorized-oracles principal bool)
+
+(define-map governance-proposals 
+  uint
+  {
+    proposer: principal,
+    parameter-type: (string-ascii 32),
+    new-value: uint,
+    votes-for: uint,
+    votes-against: uint,
+    start-block: uint,
+    executed: bool
+  }
+)
+
+(define-map governance-votes 
+  {proposal-id: uint, voter: principal}
+  {vote: bool, voting-power: uint}
+)
 
 (define-read-only (get-contract-owner)
   CONTRACT_OWNER
@@ -71,12 +99,12 @@
 
 (define-read-only (is-liquidatable (user principal))
   (let ((ratio (get-collateral-ratio user)))
-    (and (> ratio u0) (< ratio LIQUIDATION_THRESHOLD))
+    (and (> ratio u0) (< ratio (var-get governance-liquidation-threshold)))
   )
 )
 
 (define-read-only (calculate-max-mint (collateral-amount uint))
-  (/ (* collateral-amount (var-get oracle-price)) (* MIN_COLLATERAL_RATIO u100))
+  (/ (* collateral-amount (var-get oracle-price)) (* (var-get governance-min-collateral-ratio) u100))
 )
 
 (define-read-only (is-oracle-fresh)
@@ -85,6 +113,26 @@
 
 (define-read-only (get-stability-pool)
   (var-get stability-pool)
+)
+
+(define-read-only (get-governance-parameters)
+  {
+    min-collateral-ratio: (var-get governance-min-collateral-ratio),
+    liquidation-threshold: (var-get governance-liquidation-threshold),
+    stability-fee: (var-get governance-stability-fee)
+  }
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+  (map-get? governance-proposals proposal-id)
+)
+
+(define-read-only (get-vote (proposal-id uint) (voter principal))
+  (map-get? governance-votes {proposal-id: proposal-id, voter: voter})
+)
+
+(define-read-only (get-voting-power (user principal))
+  (ft-get-balance stable-token user)
 )
 
 (define-private (update-position (user principal) (collateral uint) (debt uint))
@@ -101,7 +149,7 @@
   (let (
     (position (get-user-position user))
     (blocks-passed (- burn-block-height (get last-update position)))
-    (fee-amount (/ (* (get debt position) STABILITY_FEE blocks-passed) (* u365 u144 u100)))
+    (fee-amount (/ (* (get debt position) (var-get governance-stability-fee) blocks-passed) (* u365 u144 u100)))
   )
     (if (> fee-amount u0)
       (update-position user 
@@ -172,7 +220,7 @@
     
     (if (> current-debt u0)
       (asserts! 
-        (>= (/ (* new-collateral (var-get oracle-price)) (* current-debt u100)) MIN_COLLATERAL_RATIO)
+        (>= (/ (* new-collateral (var-get oracle-price)) (* current-debt u100)) (var-get governance-min-collateral-ratio))
         ERR_INSUFFICIENT_COLLATERAL
       )
       true
@@ -276,5 +324,78 @@
       (try! (ft-mint? stable-token token-reward tx-sender))
       (ok token-reward)
     )
+  )
+)
+
+(define-public (create-governance-proposal (parameter-type (string-ascii 32)) (new-value uint))
+  (let ((current-balance (ft-get-balance stable-token tx-sender)))
+    (asserts! (>= current-balance MIN_PROPOSAL_THRESHOLD) ERR_INSUFFICIENT_BALANCE)
+    (asserts! (> new-value u0) ERR_INVALID_AMOUNT)
+    (let ((proposal-id (+ (var-get proposal-nonce) u1)))
+      (map-set governance-proposals proposal-id
+        {
+          proposer: tx-sender,
+          parameter-type: parameter-type,
+          new-value: new-value,
+          votes-for: u0,
+          votes-against: u0,
+          start-block: burn-block-height,
+          executed: false
+        }
+      )
+      (var-set proposal-nonce proposal-id)
+      (ok proposal-id)
+    )
+  )
+)
+
+(define-public (vote-on-proposal (proposal-id uint) (support bool))
+  (let (
+    (proposal (unwrap! (map-get? governance-proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (voting-power (ft-get-balance stable-token tx-sender))
+    (vote-key {proposal-id: proposal-id, voter: tx-sender})
+  )
+    (asserts! (> voting-power u0) ERR_INSUFFICIENT_BALANCE)
+    (asserts! (< burn-block-height (+ (get start-block proposal) VOTING_PERIOD)) ERR_VOTING_PERIOD_ENDED)
+    (asserts! (is-none (map-get? governance-votes vote-key)) ERR_ALREADY_VOTED)
+    
+    (map-set governance-votes vote-key {vote: support, voting-power: voting-power})
+    
+    (if support
+      (map-set governance-proposals proposal-id
+        (merge proposal {votes-for: (+ (get votes-for proposal) voting-power)})
+      )
+      (map-set governance-proposals proposal-id
+        (merge proposal {votes-against: (+ (get votes-against proposal) voting-power)})
+      )
+    )
+    (ok support)
+  )
+)
+
+(define-public (execute-proposal (proposal-id uint))
+  (let (
+    (proposal (unwrap! (map-get? governance-proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (total-votes (+ (get votes-for proposal) (get votes-against proposal)))
+  )
+    (asserts! (>= burn-block-height (+ (get start-block proposal) VOTING_PERIOD)) ERR_VOTING_PERIOD_ENDED)
+    (asserts! (not (get executed proposal)) ERR_PROPOSAL_NOT_EXECUTABLE)
+    (asserts! (> (get votes-for proposal) (get votes-against proposal)) ERR_PROPOSAL_NOT_EXECUTABLE)
+    
+    (if (is-eq (get parameter-type proposal) "min-collateral-ratio")
+      (var-set governance-min-collateral-ratio (get new-value proposal))
+      (if (is-eq (get parameter-type proposal) "liquidation-threshold")
+        (var-set governance-liquidation-threshold (get new-value proposal))
+        (if (is-eq (get parameter-type proposal) "stability-fee")
+          (var-set governance-stability-fee (get new-value proposal))
+          false
+        )
+      )
+    )
+    
+    (map-set governance-proposals proposal-id
+      (merge proposal {executed: true})
+    )
+    (ok (get new-value proposal))
   )
 )
