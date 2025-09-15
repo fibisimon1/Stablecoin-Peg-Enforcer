@@ -9,6 +9,8 @@
 (define-constant ERR_VOTING_PERIOD_ENDED (err u108))
 (define-constant ERR_ALREADY_VOTED (err u109))
 (define-constant ERR_PROPOSAL_NOT_EXECUTABLE (err u110))
+(define-constant ERR_FLASH_LOAN_NOT_REPAID (err u111))
+(define-constant ERR_CALLBACK_FAILED (err u112))
 
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant PEG_PRICE u1000000)
@@ -18,6 +20,8 @@
 (define-constant MAX_ORACLE_AGE u100)
 (define-constant VOTING_PERIOD u1008)
 (define-constant MIN_PROPOSAL_THRESHOLD u1000000000)
+(define-constant FLASH_LOAN_FEE_BPS u9)
+(define-constant MAX_FLASH_LOAN_AMOUNT u100000000000)
 
 (define-fungible-token stable-token)
 
@@ -31,6 +35,8 @@
 (define-data-var governance-min-collateral-ratio uint MIN_COLLATERAL_RATIO)
 (define-data-var governance-liquidation-threshold uint LIQUIDATION_THRESHOLD)
 (define-data-var governance-stability-fee uint STABILITY_FEE)
+(define-data-var total-flash-loan-fees uint u0)
+(define-data-var flash-loan-active bool false)
 
 (define-map user-positions 
   principal 
@@ -133,6 +139,19 @@
 
 (define-read-only (get-voting-power (user principal))
   (ft-get-balance stable-token user)
+)
+
+(define-read-only (get-flash-loan-info)
+  {
+    fee-bps: FLASH_LOAN_FEE_BPS,
+    max-amount: MAX_FLASH_LOAN_AMOUNT,
+    total-fees-collected: (var-get total-flash-loan-fees),
+    active: (var-get flash-loan-active)
+  }
+)
+
+(define-read-only (calculate-flash-loan-fee (amount uint))
+  (/ (* amount FLASH_LOAN_FEE_BPS) u10000)
 )
 
 (define-private (update-position (user principal) (collateral uint) (debt uint))
@@ -399,3 +418,49 @@
     (ok (get new-value proposal))
   )
 )
+
+(define-public (flash-loan (amount uint))
+  (let (
+    (fee (calculate-flash-loan-fee amount))
+    (total-repayment (+ amount fee))
+    (initial-balance (ft-get-balance stable-token tx-sender))
+  )
+    (asserts! (not (var-get emergency-pause)) ERR_UNAUTHORIZED)
+    (asserts! (not (var-get flash-loan-active)) ERR_UNAUTHORIZED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= amount MAX_FLASH_LOAN_AMOUNT) ERR_INVALID_AMOUNT)
+    
+    (var-set flash-loan-active true)
+    (try! (ft-mint? stable-token amount tx-sender))
+    (ok {amount: amount, fee: fee, repayment-required: total-repayment})
+  )
+)
+
+(define-public (repay-flash-loan (amount uint))
+  (let (
+    (fee (calculate-flash-loan-fee amount))
+    (total-repayment (+ amount fee))
+  )
+    (asserts! (var-get flash-loan-active) ERR_UNAUTHORIZED)
+    (asserts! (>= (ft-get-balance stable-token tx-sender) total-repayment) ERR_FLASH_LOAN_NOT_REPAID)
+    
+    (try! (ft-burn? stable-token total-repayment tx-sender))
+    (var-set total-flash-loan-fees (+ (var-get total-flash-loan-fees) fee))
+    (var-set flash-loan-active false)
+    (ok total-repayment)
+  )
+)
+
+(define-public (withdraw-flash-loan-fees (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= amount (var-get total-flash-loan-fees)) ERR_INSUFFICIENT_BALANCE)
+    
+    (try! (ft-mint? stable-token amount tx-sender))
+    (var-set total-flash-loan-fees (- (var-get total-flash-loan-fees) amount))
+    (ok amount)
+  )
+)
+
+
