@@ -11,6 +11,8 @@
 (define-constant ERR_PROPOSAL_NOT_EXECUTABLE (err u110))
 (define-constant ERR_FLASH_LOAN_NOT_REPAID (err u111))
 (define-constant ERR_CALLBACK_FAILED (err u112))
+(define-constant ERR_NO_REWARDS_AVAILABLE (err u113))
+(define-constant ERR_REWARD_ALREADY_CLAIMED (err u114))
 
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant PEG_PRICE u1000000)
@@ -22,6 +24,9 @@
 (define-constant MIN_PROPOSAL_THRESHOLD u1000000000)
 (define-constant FLASH_LOAN_FEE_BPS u9)
 (define-constant MAX_FLASH_LOAN_AMOUNT u100000000000)
+(define-constant REWARD_RATE_BPS u50)
+(define-constant REWARD_THRESHOLD_RATIO u200)
+(define-constant REWARD_DISTRIBUTION_INTERVAL u1008)
 
 (define-fungible-token stable-token)
 
@@ -37,6 +42,9 @@
 (define-data-var governance-stability-fee uint STABILITY_FEE)
 (define-data-var total-flash-loan-fees uint u0)
 (define-data-var flash-loan-active bool false)
+(define-data-var total-rewards-distributed uint u0)
+(define-data-var reward-pool uint u0)
+(define-data-var last-reward-distribution uint u0)
 
 (define-map user-positions 
   principal 
@@ -62,9 +70,18 @@
   }
 )
 
-(define-map governance-votes 
+(define-map governance-votes
   {proposal-id: uint, voter: principal}
   {vote: bool, voting-power: uint}
+)
+
+(define-map user-rewards
+  principal
+  {
+    accumulated-rewards: uint,
+    last-claim-block: uint,
+    last-reward-block: uint
+  }
 )
 
 (define-read-only (get-contract-owner)
@@ -152,6 +169,46 @@
 
 (define-read-only (calculate-flash-loan-fee (amount uint))
   (/ (* amount FLASH_LOAN_FEE_BPS) u10000)
+)
+
+(define-read-only (get-user-rewards (user principal))
+  (default-to
+    {accumulated-rewards: u0, last-claim-block: u0, last-reward-block: u0}
+    (map-get? user-rewards user)
+  )
+)
+
+(define-read-only (is-eligible-for-rewards (user principal))
+  (let ((position (get-user-position user)))
+    (and
+      (> (get collateral position) u0)
+      (> (get debt position) u0)
+      (>= (get-collateral-ratio user) REWARD_THRESHOLD_RATIO)
+    )
+  )
+)
+
+(define-read-only (calculate-user-reward (user principal))
+  (if (is-eligible-for-rewards user)
+    (let (
+      (position (get-user-position user))
+      (debt-amount (get debt position))
+      (reward-amount (/ (* debt-amount REWARD_RATE_BPS) u10000))
+    )
+      reward-amount
+    )
+    u0
+  )
+)
+
+(define-read-only (get-reward-pool-info)
+  {
+    total-pool: (var-get reward-pool),
+    total-distributed: (var-get total-rewards-distributed),
+    last-distribution-block: (var-get last-reward-distribution),
+    reward-rate-bps: REWARD_RATE_BPS,
+    reward-threshold-ratio: REWARD_THRESHOLD_RATIO
+  }
 )
 
 (define-private (update-position (user principal) (collateral uint) (debt uint))
@@ -456,10 +513,87 @@
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
     (asserts! (> amount u0) ERR_INVALID_AMOUNT)
     (asserts! (<= amount (var-get total-flash-loan-fees)) ERR_INSUFFICIENT_BALANCE)
-    
+
     (try! (ft-mint? stable-token amount tx-sender))
     (var-set total-flash-loan-fees (- (var-get total-flash-loan-fees) amount))
     (ok amount)
+  )
+)
+
+(define-public (fund-reward-pool (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set reward-pool (+ (var-get reward-pool) amount))
+    (ok amount)
+  )
+)
+
+(define-public (claim-rewards)
+  (let (
+    (user-reward-data (get-user-rewards tx-sender))
+    (eligible (is-eligible-for-rewards tx-sender))
+    (reward-amount (calculate-user-reward tx-sender))
+    (available-pool (var-get reward-pool))
+  )
+    (asserts! eligible ERR_INSUFFICIENT_COLLATERAL)
+    (asserts! (> reward-amount u0) ERR_NO_REWARDS_AVAILABLE)
+    (asserts! (<= reward-amount available-pool) ERR_NO_REWARDS_AVAILABLE)
+
+    (let ((current-block burn-block-height))
+      (asserts! (or
+        (is-eq (get last-claim-block user-reward-data) u0)
+        (>= (- current-block (get last-claim-block user-reward-data)) REWARD_DISTRIBUTION_INTERVAL)
+      ) ERR_REWARD_ALREADY_CLAIMED)
+
+      (try! (as-contract (stx-transfer? reward-amount tx-sender tx-sender)))
+      (map-set user-rewards tx-sender
+        {
+          accumulated-rewards: (+ (get accumulated-rewards user-reward-data) reward-amount),
+          last-claim-block: current-block,
+          last-reward-block: current-block
+        }
+      )
+      (var-set reward-pool (- available-pool reward-amount))
+      (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) reward-amount))
+      (ok reward-amount)
+    )
+  )
+)
+
+(define-public (distribute-rewards (users (list 10 principal)))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (fold distribute-reward-to-user users u0)
+    (ok (len users))
+  )
+)
+
+(define-private (distribute-reward-to-user (user principal) (count uint))
+  (if (is-eligible-for-rewards user)
+    (let (
+      (reward-amount (calculate-user-reward user))
+      (available-pool (var-get reward-pool))
+      (user-reward-data (get-user-rewards user))
+    )
+      (if (and (> reward-amount u0) (<= reward-amount available-pool))
+        (begin
+          (map-set user-rewards user
+            {
+              accumulated-rewards: (+ (get accumulated-rewards user-reward-data) reward-amount),
+              last-claim-block: burn-block-height,
+              last-reward-block: burn-block-height
+            }
+          )
+          (var-set reward-pool (- available-pool reward-amount))
+          (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) reward-amount))
+          (+ count u1)
+        )
+        count
+      )
+    )
+    count
   )
 )
 
