@@ -14,6 +14,11 @@
 (define-constant ERR_NO_REWARDS_AVAILABLE (err u113))
 (define-constant ERR_REWARD_ALREADY_CLAIMED (err u114))
 
+(define-constant ERR_TRANSFER_NOT_ALLOWED (err u115))
+(define-constant ERR_TRANSFER_NOT_FOUND (err u116))
+(define-constant ERR_POSITION_EMPTY (err u117))
+(define-constant ERR_RECIPIENT_NOT_EMPTY (err u118))
+
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant PEG_PRICE u1000000)
 (define-constant MIN_COLLATERAL_RATIO u150)
@@ -82,6 +87,11 @@
     last-claim-block: uint,
     last-reward-block: uint
   }
+)
+
+(define-map position-transfer-requests
+  {from: principal, to: principal}
+  bool
 )
 
 (define-read-only (get-contract-owner)
@@ -594,6 +604,56 @@
       )
     )
     count
+  )
+)
+
+(define-public (propose-position-transfer (to principal))
+  (let (
+    (sender tx-sender)
+    (key {from: sender, to: to})
+    (sender-position (get-user-position sender))
+    (recipient-position (get-user-position to))
+    (sender-total (+ (get collateral sender-position) (get debt sender-position)))
+    (recipient-total (+ (get collateral recipient-position) (get debt recipient-position)))
+  )
+    (asserts! (not (var-get emergency-pause)) ERR_UNAUTHORIZED)
+    (asserts! (not (is-eq sender to)) ERR_TRANSFER_NOT_ALLOWED)
+    (asserts! (> sender-total u0) ERR_POSITION_EMPTY)
+    (asserts! (is-eq recipient-total u0) ERR_RECIPIENT_NOT_EMPTY)
+    (asserts! (is-none (map-get? position-transfer-requests key)) ERR_TRANSFER_NOT_ALLOWED)
+    (ok (map-set position-transfer-requests key true))
+  )
+)
+
+(define-public (accept-position-transfer (from principal))
+  (let (
+    (sender from)
+    (recipient tx-sender)
+    (key {from: sender, to: recipient})
+    (has-request (default-to false (map-get? position-transfer-requests key)))
+    (from-position (get-user-position sender))
+    (recipient-position (get-user-position recipient))
+    (recipient-total (+ (get collateral recipient-position) (get debt recipient-position)))
+  )
+    (asserts! (not (var-get emergency-pause)) ERR_UNAUTHORIZED)
+    (asserts! has-request ERR_TRANSFER_NOT_FOUND)
+    (asserts! (is-eq recipient-total u0) ERR_RECIPIENT_NOT_EMPTY)
+    (map-set user-positions recipient
+      {
+        collateral: (get collateral from-position),
+        debt: (get debt from-position),
+        last-update: (get last-update from-position)
+      }
+    )
+    (map-set user-positions sender
+      {
+        collateral: u0,
+        debt: u0,
+        last-update: burn-block-height
+      }
+    )
+    (map-delete position-transfer-requests key)
+    (ok true)
   )
 )
 
