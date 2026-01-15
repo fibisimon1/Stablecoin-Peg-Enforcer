@@ -33,6 +33,10 @@
 (define-constant REWARD_THRESHOLD_RATIO u200)
 (define-constant REWARD_DISTRIBUTION_INTERVAL u1008)
 
+(define-constant TOKEN_NAME "Stablecoin Peg Enforcer USD")
+(define-constant TOKEN_SYMBOL "SPEUSD")
+(define-constant TOKEN_DECIMALS u6)
+
 (define-fungible-token stable-token)
 
 (define-data-var oracle-price uint PEG_PRICE)
@@ -657,4 +661,36 @@
   )
 )
 
+(define-read-only (get-name)
+  (ok TOKEN_NAME)
+)
+
+(define-read-only (get-symbol)
+  (ok TOKEN_SYMBOL)
+)
+
+(define-read-only (get-decimals)
+  (ok TOKEN_DECIMALS)
+)
+
+(define-read-only (get-token-uri)
+  (ok none)
+)
+
+(define-read-only (get-balance (account principal))
+  (ok (ft-get-balance stable-token account))
+)
+
+(define-read-only (get-total-supply)
+  (ok (ft-get-supply stable-token))
+)
+
+(define-public (transfer (amount uint) (sender principal) (recipient principal) (memo (optional (buff 34))))
+  (begin
+    (asserts! (is-eq tx-sender sender) ERR_UNAUTHORIZED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (try! (ft-transfer? stable-token amount sender recipient))
+    (ok true)
+  )
+)
 
